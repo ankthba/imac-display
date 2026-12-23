@@ -5,8 +5,6 @@
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import "Common.h"
 #import "VirtualDisplay.h"
-#define W 2560
-#define H 1440
 #define MBIT 1000000.0
 
 static NSUserDefaults *Pref(void) { return NSUserDefaults.standardUserDefaults; }
@@ -16,11 +14,13 @@ static NSUserDefaults *Pref(void) { return NSUserDefaults.standardUserDefaults; 
 @property(copy) void (^onEnded)(NSString *reason, BOOL retry); // main queue
 @property BOOL pattern, sound;
 @property double maxBitrate;
+@property Res res; // zero width: match the other Mac
 - (void)startWithEndpoint:(nw_endpoint_t)ep params:(nw_parameters_t)p;
 - (void)stop;
 @end
 
 @implementation Engine {
+    int W, H; BOOL _auto, _begun; NSString *_peer;
     dispatch_queue_t _q; Link *_link; CGVirtualDisplay *_display; SCStream *_stream;
     VTCompressionSessionRef _enc; dispatch_source_t _tick, _patternTimer;
     CVPixelBufferRef _latest; uint64_t _latestNs; BOOL _dirty, _forceKey, _stopped;
@@ -40,14 +40,19 @@ static NSUserDefaults *Pref(void) { return NSUserDefaults.standardUserDefaults; 
 - (void)status:(NSString *)s { dispatch_async(dispatch_get_main_queue(), ^{ if (!self->_stopped && self.onStatus) self.onStatus(s); }); }
 
 - (void)startWithEndpoint:(nw_endpoint_t)ep params:(nw_parameters_t)p {
+    _auto = !_res.w;
     _link = [[Link alloc] initWithConnection:nw_connection_create(ep, p) queue:_q];
     __weak Engine *w = self;
     _link.onReady = ^{
         Engine *s = w; if (!s) return;
         [s->_link send:MsgHello flags:0 seq:0 time:NowNs() time2:0 payload:nil];
-        dispatch_async(dispatch_get_main_queue(), ^{ [s beginCapture]; });
+        // Automatic waits for the receiver to describe its screen. Version 1.0 receivers never do, so give up quickly.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, s->_auto ? 2 * NSEC_PER_SEC : 0), dispatch_get_main_queue(), ^{
+            if (s->_auto && !s->_begun) { s->_res = (Res){ 2560, 1440, NO }; s->_peer = @"no size reported, using the default"; }
+            [s beginCapture];
+        });
     };
-    _link.onMessage = ^(MsgHeader h, NSData *d) { [w message:h]; };
+    _link.onMessage = ^(MsgHeader h, NSData *d) { [w message:h data:d]; };
     _link.onClosed = ^(NSString *why) { [w end:why retry:YES]; };
     [_link start];
 }
@@ -78,11 +83,12 @@ static NSUserDefaults *Pref(void) { return NSUserDefaults.standardUserDefaults; 
 
 #pragma mark Capture
 - (void)beginCapture { // main
-    if (_stopped) return;
+    if (_stopped || _begun) return;
+    _begun = YES; W = _res.w; H = _res.h;
     IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionLevelOn, CFSTR("Streaming to iMac"), &_awake);
     dispatch_async(_q, ^{ [self setupEncoder]; });
     if (_pattern) { [self startPattern]; return; }
-    _display = MakeVirtualDisplay();
+    _display = MakeVirtualDisplay(_res);
     if (!_display) { [self end:@"macOS refused to create the virtual display" retry:NO]; return; }
     [self findDisplay:20];
 }
@@ -229,8 +235,22 @@ static NSUserDefaults *Pref(void) { return NSUserDefaults.standardUserDefaults; 
 }
 
 #pragma mark Flow control
-- (void)message:(MsgHeader)h {
-    if (h.type == MsgPing) [_link send:MsgPong flags:0 seq:0 time:h.time time2:NowNs() payload:nil];
+- (void)hello:(NSData *)d {
+    NSDictionary *i = [NSJSONSerialization JSONObjectWithData:[NSData dataWithData:d] options:0 error:nil];
+    if (![i isKindOfClass:NSDictionary.class] || ![i[@"w"] isKindOfClass:NSNumber.class] || ![i[@"h"] isKindOfClass:NSNumber.class]) return;
+    int w = [i[@"w"] intValue], h = [i[@"h"] intValue]; BOOL retina = [i[@"retina"] isEqual:@YES];
+    if (w < 640 || h < 480 || w > 16384 || h > 16384) return;
+    Res r = FitRes(w, h, retina);
+    if (!ValidRes(r)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self->_auto || self->_begun) return;
+        self->_res = r; self->_peer = [NSString stringWithFormat:@"matched to a %d × %d screen", w, h];
+        [self beginCapture];
+    });
+}
+- (void)message:(MsgHeader)h data:(NSData *)d {
+    if (h.type == MsgHello && d) [self hello:d];
+    else if (h.type == MsgPing) [_link send:MsgPong flags:0 seq:0 time:h.time time2:NowNs() payload:nil];
     else if (h.type == MsgKeyRequest) { _forceKey = YES; _dirty = _latest != NULL; [self pump]; }
     else if (h.type == MsgAck && (int32_t)(h.seq - _acked) > 0 && (int32_t)(_seq - h.seq) >= 0) {
         _acked = h.seq; _lastAck = NowNs();
@@ -264,8 +284,8 @@ static NSUserDefaults *Pref(void) { return NSUserDefaults.standardUserDefaults; 
     }
     if (now - _lastStatus > 1000000000ull) {
         double secs = _lastStatus ? (now - _lastStatus) / 1e9 : 1;
-        NSString *s = [NSString stringWithFormat:@"Connected over %@: %.0f fps, %.0f Mbit/s now, limit %.0f, %d frames skipped",
-                       _link.interfaceName, _frames / secs, _bytes * 8 / secs / MBIT, _bitrate / MBIT, _coalesced];
+        NSString *s = [NSString stringWithFormat:@"Connected over %@ at %@%@: %.0f fps, %.0f Mbit/s now, limit %.0f, %d frames skipped",
+                       _link.interfaceName, ResText(_res), _peer ? [NSString stringWithFormat:@" (%@)", _peer] : @"", _frames / secs, _bytes * 8 / secs / MBIT, _bitrate / MBIT, _coalesced];
         if ([Pref() boolForKey:@"autostart"]) NSLog(@"%@", s);
         [self status:s];
         _frames = _coalesced = 0; _bytes = 0; _lastStatus = now;
@@ -295,7 +315,7 @@ static NSUserDefaults *Pref(void) { return NSUserDefaults.standardUserDefaults; 
 - (void)startPattern {
     NSDictionary *attr = @{ (id)kCVPixelBufferIOSurfacePropertiesKey: @{} };
     CVPixelBufferPoolRef pool = NULL;
-    CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)@{ (id)kCVPixelBufferWidthKey: @W, (id)kCVPixelBufferHeightKey: @H,
+    CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)@{ (id)kCVPixelBufferWidthKey: @(W), (id)kCVPixelBufferHeightKey: @(H),
         (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange), (id)kCVPixelBufferIOSurfacePropertiesKey: attr[(id)kCVPixelBufferIOSurfacePropertiesKey] }, &pool);
     BOOL noise = [Pref() boolForKey:@"noise"];
     int noiseRows = [Pref() objectForKey:@"noiseRows"] ? (int)[Pref() integerForKey:@"noiseRows"] : H;
@@ -311,8 +331,8 @@ static NSUserDefaults *Pref(void) { return NSUserDefaults.standardUserDefaults; 
         int ph = self->_phase += 8;
         // Color bars, scrolling text-like detail, and a flat gray ramp.
         static const uint8_t Y[8] = {255,237,201,183,72,54,18,0}, U[8] = {128,0,157,29,227,99,255,128}, V[8] = {128,140,0,12,244,255,116,128};
-        static uint8_t row[W + 4096]; static dispatch_once_t once;
-        dispatch_once(&once, ^{ for (int x = 0; x < W + 4096; x++) row[x] = arc4random_uniform(4) ? 245 : 20; });
+        static uint8_t row[kMaxW + 4096]; static dispatch_once_t once;
+        dispatch_once(&once, ^{ for (int x = 0; x < kMaxW + 4096; x++) row[x] = arc4random_uniform(4) ? 245 : 20; });
         for (int j = 0; j < H; j++) {
             uint8_t *r = y + j * ys;
             if (j < H / 3) for (int x = 0; x < W; x++) r[x] = Y[x * 8 / W];
@@ -349,7 +369,7 @@ static NSUserDefaults *Pref(void) { return NSUserDefaults.standardUserDefaults; 
 @interface App : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @end
 @implementation App {
-    NSWindow *_win; NSPopUpButton *_macs, *_quality; NSTextField *_host, *_code, *_status; NSButton *_sound, *_go;
+    NSWindow *_win; NSPopUpButton *_macs, *_quality, *_size; NSTextField *_host, *_code, *_status; NSButton *_sound, *_go;
     nw_browser_t _browser; NSMutableDictionary<NSString *, nw_endpoint_t> *_found; Engine *_engine; BOOL _wanted;
 }
 - (NSTextField *)label:(NSString *)s { NSTextField *l = [NSTextField labelWithString:s]; l.alignment = NSTextAlignmentRight; return l; }
@@ -367,6 +387,20 @@ static NSUserDefaults *Pref(void) { return NSUserDefaults.standardUserDefaults; 
     _macs = [NSPopUpButton new]; [_macs addItemWithTitle:@"Looking for your iMac…"];
     _host = [NSTextField textFieldWithString:[Pref() stringForKey:@"host"] ?: @""]; _host.placeholderString = @"Only if it isn't found, e.g. 192.168.1.20";
     _code = [NSTextField textFieldWithString:[Pref() stringForKey:@"code"] ?: @""]; _code.placeholderString = @"Shown on the iMac";
+    _size = [NSPopUpButton new]; _size.target = self; _size.action = @selector(sizeChanged);
+    [_size addItemWithTitle:@"Automatic (match the other Mac)"]; _size.lastItem.representedObject = @"auto";
+    const char *group = "";
+    for (size_t i = 0; i < sizeof kPresets / sizeof *kPresets; i++) {
+        if (strcmp(group, kPresets[i].group)) {
+            group = kPresets[i].group;
+            [_size.menu addItem:[NSMenuItem sectionHeaderWithTitle:@(group)]];
+        }
+        // Added through the menu: NSPopUpButton removes earlier items with the same title.
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"%s: %@", kPresets[i].name, ResText(kPresets[i].res)] action:nil keyEquivalent:@""];
+        it.representedObject = @(kPresets[i].name); it.tag = i; [_size.menu addItem:it];
+    }
+    NSString *want = [Pref() stringForKey:@"preset"];
+    for (NSMenuItem *it in _size.itemArray) if (want && [it.representedObject isEqual:want]) [_size selectItem:it];
     _quality = [NSPopUpButton new]; [_quality addItemsWithTitles:@[@"Weak Wi-Fi (up to 40 Mbit/s)", @"Balanced, lowest lag (up to 60 Mbit/s)", @"Sharpest, a bit more lag (up to 180 Mbit/s)"]];
     [_quality selectItemAtIndex:MAX(0, MIN(2, [Pref() integerForKey:@"quality"]))];
     _sound = [NSButton checkboxWithTitle:@"Play sound on the iMac (mutes this Mac)" target:nil action:nil];
@@ -376,15 +410,15 @@ static NSUserDefaults *Pref(void) { return NSUserDefaults.standardUserDefaults; 
     _status.textColor = NSColor.secondaryLabelColor;
     NSGridView *g = [NSGridView gridViewWithViews:@[
         @[[self label:@"iMac:"], _macs], @[[self label:@"Address:"], _host], @[[self label:@"Pairing code:"], _code],
-        @[[self label:@"Quality:"], _quality], @[NSGridCell.emptyContentView, _sound], @[NSGridCell.emptyContentView, _go], @[NSGridCell.emptyContentView, _status]]];
+        @[[self label:@"Resolution:"], _size], @[[self label:@"Quality:"], _quality], @[NSGridCell.emptyContentView, _sound], @[NSGridCell.emptyContentView, _go], @[NSGridCell.emptyContentView, _status]]];
     g.rowSpacing = 10; g.translatesAutoresizingMaskIntoConstraints = NO; [g columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
-    _win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 500, 320) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
+    _win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 560, 360) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
     _win.title = @"iMac Display"; _win.releasedWhenClosed = NO; _win.delegate = self;
     [_win.contentView addSubview:g];
     [NSLayoutConstraint activateConstraints:@[
         [g.leadingAnchor constraintEqualToAnchor:_win.contentView.leadingAnchor constant:24], [g.trailingAnchor constraintEqualToAnchor:_win.contentView.trailingAnchor constant:-24],
         [g.topAnchor constraintEqualToAnchor:_win.contentView.topAnchor constant:24], [_status.heightAnchor constraintGreaterThanOrEqualToConstant:52],
-        [_status.widthAnchor constraintEqualToConstant:330], [_host.widthAnchor constraintEqualToConstant:330], [_code.widthAnchor constraintEqualToConstant:330]]];
+        [_status.widthAnchor constraintEqualToConstant:400], [_host.widthAnchor constraintEqualToConstant:400], [_code.widthAnchor constraintEqualToConstant:400], [_size.widthAnchor constraintEqualToConstant:400]]];
     [_win center]; [_win makeKeyAndOrderFront:nil]; [NSApp activate];
     [self browse];
     if ([Pref() boolForKey:@"autostart"]) {
@@ -412,6 +446,19 @@ static NSUserDefaults *Pref(void) { return NSUserDefaults.standardUserDefaults; 
     });
     nw_browser_start(_browser);
 }
+- (Res)chosenRes {
+    NSString *test = [Pref() boolForKey:@"autostart"] ? [Pref() stringForKey:@"res"] : nil; // e.g. -res 1920x1080 or 4096x2304@2x
+    if (test) { Res r = ResFromKey(test); return ValidRes(r) ? r : (Res){0}; }
+    NSMenuItem *it = _size.selectedItem;
+    return !it || [it.representedObject isEqual:@"auto"] ? (Res){0} : kPresets[it.tag].res;
+}
+- (void)sizeChanged { // works while connected: reconnect with the new size
+    [Pref() setObject:_size.selectedItem.representedObject forKey:@"preset"];
+    if (!_wanted || !_engine) return;
+    [_engine stop]; _engine = nil;
+    [self ui:@"Changing resolution…"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{ if (self->_wanted && !self->_engine) [self connect]; });
+}
 - (void)toggle {
     if (_wanted) { _wanted = NO; [_engine stop]; _engine = nil; [self ui:@"Stopped."]; return; }
     BOOL test = [Pref() boolForKey:@"autostart"];
@@ -435,7 +482,7 @@ static NSUserDefaults *Pref(void) { return NSUserDefaults.standardUserDefaults; 
     _status.stringValue = s;
 }
 - (void)connect {
-    if (!_wanted) return;
+    if (!_wanted || _engine) return;
     NSString *host = [_host.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
     nw_endpoint_t ep = host.length ? nw_endpoint_create_host(host.UTF8String, PortString()) : _found[_macs.titleOfSelectedItem ?: @""];
     if (!ep) { [self ui:@"Looking for your iMac… Check that the receiver app is open and both Macs are on the same network."]; [self retry]; return; }
@@ -443,6 +490,7 @@ static NSUserDefaults *Pref(void) { return NSUserDefaults.standardUserDefaults; 
     _engine = [Engine new];
     _engine.pattern = [Pref() boolForKey:@"pattern"];
     _engine.sound = _sound.state;
+    _engine.res = [self chosenRes];
     _engine.maxBitrate = (double[]){40, 60, 180}[_quality.indexOfSelectedItem] * MBIT;
     __weak App *w = self;
     _engine.onStatus = ^(NSString *s) { App *a = w; if (a) a->_status.stringValue = s; };

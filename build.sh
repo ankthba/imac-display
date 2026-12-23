@@ -8,7 +8,7 @@ make_app() { # name, bundle id, executable, minimum macOS, extra plist
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleName</key><string>$1</string><key>CFBundleIdentifier</key><string>$2</string><key>CFBundleExecutable</key><string>$3</string>
-<key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>2</string><key>CFBundleShortVersionString</key><string>1.1</string>
 <key>LSMinimumSystemVersion</key><string>$4</string><key>NSHighResolutionCapable</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>Connects your MacBook and iMac to each other.</string>
 <key>NSBonjourServices</key><array><string>_imacdisplay._tcp</string></array>

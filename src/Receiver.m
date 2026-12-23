@@ -8,6 +8,7 @@
 #import <ifaddrs.h>
 #import <arpa/inet.h>
 #import <net/if.h>
+#import <sys/sysctl.h>
 #import "Common.h"
 
 static NSUserDefaults *Pref(void) { return NSUserDefaults.standardUserDefaults; }
@@ -91,13 +92,14 @@ static NSString *const kShader = @"#include <metal_stdlib>\nusing namespace meta
 @interface VideoView : NSView
 @property(copy) void (^onShown)(Times t, uint64_t shownNs);
 @property(readonly) int replaced;
+@property(atomic, copy) NSString *sizeText;
 - (void)show:(CVPixelBufferRef)pb times:(Times)t;
 - (void)clear;
 - (void)snapshot:(NSString *)path;
 @end
 @implementation VideoView {
     CAMetalLayer *_ml; id<MTLDevice> _dev; id<MTLCommandQueue> _cq; id<MTLRenderPipelineState> _ps; CVMetalTextureCacheRef _cache;
-    dispatch_queue_t _rq; os_unfair_lock _l; CVPixelBufferRef _next, _last; Times _nt; BOOL _sched;
+    dispatch_queue_t _rq; os_unfair_lock _l; CVPixelBufferRef _next, _last; Times _nt; BOOL _sched; size_t _seenW, _seenH;
 }
 - (instancetype)initWithFrame:(NSRect)r {
     if ((self = [super initWithFrame:r])) {
@@ -123,6 +125,7 @@ static NSString *const kShader = @"#include <metal_stdlib>\nusing namespace meta
 - (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; [self resize]; }
 - (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self resize]; }
 - (void)show:(CVPixelBufferRef)pb times:(Times)t {
+    if (CVPixelBufferGetWidth(pb) != _seenW || CVPixelBufferGetHeight(pb) != _seenH) { _seenW = CVPixelBufferGetWidth(pb); _seenH = CVPixelBufferGetHeight(pb); self.sizeText = [NSString stringWithFormat:@"%zu × %zu", _seenW, _seenH]; }
     CVPixelBufferRetain(pb);
     os_unfair_lock_lock(&_l);
     CVPixelBufferRef old = _next; _next = pb; _nt = t;
@@ -249,6 +252,25 @@ static NSString *const kShader = @"#include <metal_stdlib>\nusing namespace meta
     }
     freeifaddrs(list); return [out componentsJoinedByString:@"  or  "];
 }
+// The panel's real pixels, whatever scaling is chosen in System Preferences.
+- (NSData *)screenInfo { // main
+    NSScreen *s = _win.screen ?: NSScreen.screens.firstObject;
+    CGDirectDisplayID d = [s.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    size_t w = 0, h = 0;
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)@{ (id)kCGDisplayShowDuplicateLowResolutionModes: @YES });
+    for (CFIndex i = 0; modes && i < CFArrayGetCount(modes); i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if ((CGDisplayModeGetIOFlags(m) & 0x02000000) && CGDisplayModeGetPixelWidth(m) > w) { // kDisplayModeNativeFlag
+            w = CGDisplayModeGetPixelWidth(m); h = CGDisplayModeGetPixelHeight(m);
+        }
+    }
+    if (modes) CFRelease(modes);
+    if (!w) { NSRect r = [s convertRectToBacking:s.frame]; w = r.size.width; h = r.size.height; }
+    NSString *fake = [Pref() stringForKey:@"fakeScreen"]; // tests: "2560x1440" or "5120x2880@2x"
+    BOOL retina = s.backingScaleFactor > 1;
+    if (fake) { int a = 0, b = 0; sscanf(fake.UTF8String, "%dx%d", &a, &b); w = a; h = b; retina = [fake hasSuffix:@"@2x"]; }
+    return [NSJSONSerialization dataWithJSONObject:@{ @"w": @(w), @"h": @(h), @"retina": @(retina) } options:0 error:nil];
+}
 - (void)waiting:(NSString *)s { // main
     _streaming = NO; _video.hidden = YES; _hud.hidden = YES; _info.hidden = NO; [NSCursor setHiddenUntilMouseMoves:NO];
     _info.stringValue = [NSString stringWithFormat:@"%@\n\nPairing code:  %@\n\nAddress:  %@\n\nEsc quits.  S shows speed and lag once connected.", s, _code, self.addresses];
@@ -276,7 +298,7 @@ static NSString *const kShader = @"#include <metal_stdlib>\nusing namespace meta
         Link *old = s->_link; s->_link = me; [old close];
         [s resetDecoder]; s->_bestRtt = 1e9; s->_pings = 0; s->_needKey = YES; [s->_spk reset];
         [s ping:me];
-        dispatch_async(dispatch_get_main_queue(), ^{ s->_info.stringValue = @"Connected. Waiting for the picture…"; });
+        dispatch_async(dispatch_get_main_queue(), ^{ [me send:MsgHello flags:0 seq:0 time:NowNs() time2:0 payload:[s screenInfo]]; s->_info.stringValue = @"Connected. Waiting for the picture…"; });
     };
     __weak Link *wk = k;
     k.onMessage = ^(MsgHeader h, NSData *d) { App *s = w; if (s && s->_link == wk) [s message:h data:d]; };
@@ -376,9 +398,9 @@ static NSString *const kShader = @"#include <metal_stdlib>\nusing namespace meta
     os_unfair_lock_unlock(&_sl);
     uint64_t now = NowNs(); double secs = _lastHud ? (now - _lastHud) / 1e9 : 1; _lastHud = now;
     int rep = _video.replaced, d = rep - _lastReplaced; _lastReplaced = rep;
-    NSString *s = tot.count ? [NSString stringWithFormat:@" %.0f fps   %.0f Mbit/s   lag %.0f ms (worst %.0f) \n encode %.1f   network %.1f   decode %.1f   display %.1f ms \n dropped here %d   errors %d   %@ decoding ",
-        n / secs, bytes * 8 / secs / 1e6, [tot[tot.count / 2] doubleValue], [tot.lastObject doubleValue], p[0] / n, p[1] / n, p[2] / n, p[3] / n, d, _errors, _hw ? @"hardware" : @"SOFTWARE"]
-        : [NSString stringWithFormat:@" Picture is still   %@ decoding ", _hw ? @"hardware" : @"SOFTWARE"];
+    NSString *s = tot.count ? [NSString stringWithFormat:@" %@   %.0f fps   %.0f Mbit/s   lag %.0f ms (worst %.0f) \n encode %.1f   network %.1f   decode %.1f   display %.1f ms \n dropped here %d   errors %d   %@ decoding ",
+        _video.sizeText, n / secs, bytes * 8 / secs / 1e6, [tot[tot.count / 2] doubleValue], [tot.lastObject doubleValue], p[0] / n, p[1] / n, p[2] / n, p[3] / n, d, _errors, _hw ? @"hardware" : @"SOFTWARE"]
+        : [NSString stringWithFormat:@" %@   Picture is still   %@ decoding ", _video.sizeText, _hw ? @"hardware" : @"SOFTWARE"];
     _hud.stringValue = s;
     if ([Pref() boolForKey:@"log"]) NSLog(@"%@ audio %.3f gaps %d", [s stringByReplacingOccurrencesOfString:@"\n" withString:@"|"], _spk.takePeak, _spk.takeDry);
 }
